@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 BJAI Automated Updater (GitHub Actions)
-- Refreshes 15-year publication counts from OpenAlex
+- Refreshes 15-year publication counts from OpenAlex (rotates across all 1,290 journals)
 - Re-fits damped-trend ETS(A,Ad,N) forecasts with outlier dampening
-- Automatically rolls baseYear / forecastYear forward (2027F -> 2028F -> ...)
-- Prunes expired Special Issues (deadline < today)
-- Scans FT50 & top ABDC A* journals for newly opened Special Issues via Gemini + Google Search Grounding
+- Automatically rolls baseYear / forecastYear forward (2026->2027F, 2027->2028F, ...)
+- Prunes expired Special Issues (deadline < today) across all 1,290 journals
+- Scans FT50, ABDC A*, and ABS 3/4/4* (502 journals) once a month via Gemini + Google Search Grounding
 """
 import json
 import math
@@ -19,8 +19,9 @@ from datetime import date, datetime, timezone
 DATA_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "bjai_data.json")
 OPENALEX_MAILTO = os.environ.get("OPENALEX_MAILTO", "research@bjai.org")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-MAX_OPENALEX_REFRESH = int(os.environ.get("MAX_OPENALEX_REFRESH", "250"))
-MAX_SI_SCAN_JOURNALS = int(os.environ.get("MAX_SI_SCAN_JOURNALS", "20"))
+MAX_OPENALEX_REFRESH = int(os.environ.get("MAX_OPENALEX_REFRESH", "260"))
+MAX_SI_SCAN_JOURNALS = int(os.environ.get("MAX_SI_SCAN_JOURNALS", "130"))
+SI_SLEEP_SECONDS = float(os.environ.get("SI_SLEEP_SECONDS", "6.5"))
 TODAY = date.today()
 
 
@@ -35,7 +36,6 @@ def holt_damped_forecast(series, phi=0.85):
     n = len(ys)
     if n < 3 or sum(ys) == 0:
         return 0, 0, 0, None, None
-    # Outlier dampening on final year if >2.5x trailing 3-yr median
     trailing = sorted(ys[-4:-1])
     med = trailing[len(trailing) // 2] if trailing else ys[-1]
     if med > 10 and ys[-1] > 2.5 * med:
@@ -97,7 +97,7 @@ def prune_expired_sis(journals):
 def scan_special_issues_with_gemini(journal_title, cfp_url):
     if not GEMINI_API_KEY:
         return []
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
     prompt = (
         f"Search for currently open Special Issues or Calls for Papers (submission deadline after {TODAY.isoformat()}) "
         f"for the academic journal '{journal_title}' (official portal: {cfp_url}). "
@@ -143,17 +143,20 @@ def main():
         payload = json.load(f)
 
     journals = payload["journals"]
-    base_year = TODAY.year if TODAY.month >= 11 else TODAY.year
+    base_year = TODAY.year if TODAY.month >= 11 else TODAY.year - 1
     forecast_year = base_year + 1
     years = list(range(base_year - 14, base_year + 1))
+    week_idx = TODAY.isocalendar()[1]
 
     # 1. Prune expired Special Issues across all 1,290 journals
     pruned = prune_expired_sis(journals)
     print(f"Pruned {pruned} expired Special Issues.")
 
-    # 2. Refresh OpenAlex counts for a rotating batch of journals
+    # 2. Refresh OpenAlex counts (rotating weekly batch across all 1,290 journals)
+    oa_start = (week_idx * MAX_OPENALEX_REFRESH) % max(1, len(journals))
+    oa_batch = (journals[oa_start:] + journals[:oa_start])[:MAX_OPENALEX_REFRESH]
     refreshed = 0
-    for j in journals[:MAX_OPENALEX_REFRESH]:
+    for j in oa_batch:
         oa_url = j.get("oa") or ""
         m = re.search(r"(S\d+)$", oa_url)
         if not m:
@@ -176,16 +179,18 @@ def main():
         except Exception:
             pass
         time.sleep(0.12)
-    print(f"Refreshed OpenAlex counts for {refreshed} journals.")
+    print(f"Refreshed OpenAlex counts for {refreshed}/{len(oa_batch)} journals (start={oa_start}).")
 
-    # 3. Scan FT50 + top ABDC A* journals for new Special Issues (rotating weekly batch)
+    # 3. Scan FT50 + ABDC A* + ABS 3/4/4* (502 journals) once a month (130/week)
     if GEMINI_API_KEY:
-        priority = [j for j in journals if j.get("ft50") or j.get("abdc") == "A*"]
-        week_idx = TODAY.isocalendar()[1]
-        start = (week_idx * MAX_SI_SCAN_JOURNALS) % max(1, len(priority))
-        batch = (priority[start:] + priority[:start])[:MAX_SI_SCAN_JOURNALS]
+        priority = [
+            j for j in journals
+            if j.get("ft50") or j.get("abdc") == "A*" or j.get("abs") in ("3", "4", "4*")
+        ]
+        si_start = (week_idx * MAX_SI_SCAN_JOURNALS) % max(1, len(priority))
+        si_batch = (priority[si_start:] + priority[:si_start])[:MAX_SI_SCAN_JOURNALS]
         added = 0
-        for j in batch:
+        for j in si_batch:
             found = scan_special_issues_with_gemini(j["t"], j.get("cfp") or j.get("hp") or "")
             if found:
                 existing_urls = {s.get("url") for s in (j.get("si") or [])}
@@ -194,8 +199,10 @@ def main():
                         j.setdefault("si", []).append(s)
                         existing_urls.add(s["url"])
                         added += 1
-            time.sleep(0.5)
-        print(f"Discovered {added} new Special Issues across {len(batch)} FT50/A* journals.")
+            time.sleep(SI_SLEEP_SECONDS)
+        print(f"Discovered {added} new Special Issues across {len(si_batch)} priority journals (pool={len(priority)}).")
+    else:
+        print("GEMINI_API_KEY not set; skipping AI Special Issues scan.")
 
     payload["lastUpdated"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload["baseYear"] = base_year
