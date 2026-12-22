@@ -17,12 +17,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Recalculate OpenAlex + Holt Damped + BJAI Scores
+      - name: Recalculate OpenAlex + Holt Damped + Special Issues
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENALEX_MAILTO: research@bjai.org
         run: python3 scripts/update_bjai.py
       - name: Commit updated BJAI data
         run: |
           git config user.name "BJAI Autopilot Bot"
           git config user.email "actions@github.com"
           git add data/bjai_data.json
-          git diff --staged --quiet || git commit -m "chore: weekly BJAI model refresh"
+          git diff --staged --quiet || git commit -m "chore: weekly BJAI model & Special Issues refresh"
           git push
